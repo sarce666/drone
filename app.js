@@ -648,14 +648,14 @@
     voicesOf(kind) { return kind === 'bass' ? this.bass : this.samples; },
     fading: new Map(),   // voix en cours de relâche (encore mesurées pour la lueur)
 
-    // Un seul démarrage à la fois, même si deux gestes arrivent ensemble.
-    ensure() { return this.booting ??= this.boot().catch(e => { this.booting = null; throw e; }); },
-    async boot() {
+    // Construit le graphe audio, une seule fois. Rien n'attend ici que l'audio « démarre » : sur iPad, si le
+    // premier geste n'est pas un vrai appui (un glissé sur une case, par exemple), cette attente ne finit jamais
+    // et plus aucun « Lancer » ne produit de son. Le démarrage lui-même est l'affaire d'audioGuard.unlock().
+    ensure() {
       if (this.ready) return;
       if (typeof Tone === 'undefined') { alert('Tone.js introuvable (vendor/Tone.js).'); throw new Error('Tone missing'); }
       // iPad/iPhone : son de type « lecture », pour ne pas être coupé par le mode silencieux.
       try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* non géré */ }
-      await Tone.start();
       this.master = new Tone.Gain(state.master).toDestination();
       this.droneBus = new Tone.Gain(cur()?.droneLevel ?? 1).connect(this.master); // les trois pads passent par ici
       this.synthBus = new Tone.Gain(cur()?.synthLevel ?? 1).connect(this.droneBus);
@@ -668,10 +668,11 @@
       meterLoop();
     },
 
-    async play() {
-      awake.set(true); // dès le geste de l'utilisateur, avant toute attente
+    play() {
+      awake.set(true);
       resume.mark(true);
-      await this.ensure();
+      this.ensure();
+      audioGuard.unlock(); // tout de suite, pendant le geste de l'utilisateur
       this.playing = true;
       audioGuard.start();
       rhythm.restart();
@@ -1857,25 +1858,35 @@
   // jouer, on vérifie chaque seconde et à chaque retour sur la page ; si la tablette exige un geste, le premier
   // toucher relance. Un message s'affiche quand le son est en pause ou qu'une note n'a pas pu être chargée.
   const audioGuard = {
-    timer: null,
+    timer: null, since: 0,
     get ctx() { return typeof Tone === 'undefined' ? null : Tone.getContext().rawContext; },
-    get paused() { return engine.playing && engine.ready && this.ctx && this.ctx.state !== 'running'; },
-    start() { if (!this.timer) this.timer = setInterval(() => this.check(), 1000); this.render(); },
+    get paused() { return engine.playing && !!this.ctx && this.ctx.state !== 'running'; },
+    // Demande à l'audio de (re)démarrer. Ne marche à coup sûr que pendant un vrai appui : on l'appelle donc
+    // à « Lancer » et à chaque appui tant que le son devrait jouer et ne joue pas.
+    unlock() {
+      const ctx = this.ctx;
+      if (!ctx || ctx.state === 'running') return;
+      try { ctx.resume().catch(() => {}); } catch (e) { /* geste requis */ }
+    },
+    start() { if (!this.timer) this.timer = setInterval(() => this.check(), 500); this.render(); },
     stop() { clearInterval(this.timer); this.timer = null; this.render(); },
     check() {
-      if (this.paused) { try { this.ctx.resume().catch(() => {}); } catch (e) { /* geste requis */ } }
+      if (this.paused) this.unlock();
       this.render();
     },
     render() {
       const el = $('#audio-status');
       if (!el) return;
+      // Le démarrage normal prend un instant : on n'affiche « en pause » que si ça dure.
+      if (!this.paused) this.since = 0; else if (!this.since) this.since = Date.now();
+      const stuck = this.paused && Date.now() - this.since > 700;
       const failed = engine.playing ? engine.failedCount() : 0;
-      el.textContent = this.paused ? 'Son en pause : touchez l\'écran'
+      el.textContent = stuck ? 'Son en pause : touchez l\'écran'
         : failed ? (failed > 1 ? failed + ' sons introuvables' : 'Son introuvable') + ' (réseau ?) · nouvel essai…' : '';
     },
   };
   for (const ev of ['visibilitychange', 'pageshow', 'focus']) window.addEventListener(ev, () => audioGuard.check(), true);
-  for (const ev of ['pointerdown', 'touchend', 'click', 'keydown']) window.addEventListener(ev, () => { if (audioGuard.paused) audioGuard.check(); }, true);
+  for (const ev of ['pointerup', 'touchend', 'mousedown', 'click', 'keydown']) window.addEventListener(ev, () => { if (audioGuard.paused) audioGuard.check(); }, true);
   window.addEventListener('online', () => engine.retryFailed());
 
   // Précharge les sons du morceau affiché, pour qu'ils partent tout de suite à « Lancer ».
