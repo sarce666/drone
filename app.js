@@ -25,6 +25,9 @@
     drive: 0.1, fat: false,
   };
   const DEFAULT_SAMPLE_SOUND = { ...DEFAULT_SOUND, drive: 0, fat: false };
+  // Boîte à rythme : désactivée (pas utilisée pour l'instant, et autant de travail en moins pour la tablette).
+  // Pour la réactiver : mettre true. Rien n'est supprimé, les rythmes déjà enregistrés dans les morceaux sont gardés.
+  const DRUMS_ENABLED = false;
   // Parties d'un morceau, chacune avec son gros bouton en haut. « Drone » couvre synthé et harmonium.
   const PARTS = [
     { id: 'drone', label: 'Drone' },
@@ -38,7 +41,8 @@
   const bassOn = p => p.parts.drone && p.parts.bass;
   const DRONE_PARTS = ['synth', 'harmonium', 'bass']; // ce que le bouton Drone arrête et relance d'un coup
   const padOn = { samples: sampleOn, bass: bassOn };
-  const drumsOn = p => p.parts.drums;
+  const SHOWN_PARTS = PARTS.filter(part => DRUMS_ENABLED || part.id !== 'drums'); // boutons affichés
+  const drumsOn = p => DRUMS_ENABLED && p.parts.drums;
   const HISTORY_KEY = 'drones-history-v1';
   const HISTORY_MAX = 40;        // versions gardées par morceau
   const HISTORY_GROUP_MS = 4000; // modifications rapprochées = une seule version
@@ -124,7 +128,7 @@
     r.beats = beats;
     r.div = div;
   }
-  const percUrls = () => PERC_IDS.flatMap(id => PERC[id].sounds.map(sd => sd.url));
+  const percUrls = () => DRUMS_ENABLED ? PERC_IDS.flatMap(id => PERC[id].sounds.map(sd => sd.url)) : [];
   const allSampleUrls = () => [...Array.from({ length: SAMPLE_MAX - SAMPLE_MIN + 1 }, (_, i) => wavUrl(SAMPLE_MIN + i)), BASS_URL, ...percUrls()];
 
   // ---------- État ----------
@@ -314,9 +318,10 @@
   // Résumé d'une version pour la liste.
   function describe(s) {
     const n = Object.keys(s.voices || {}).length + Object.keys(s.samples || {}).length + Object.keys(s.bass || {}).length;
-    const parts = PARTS.filter(part => s.parts?.[part.id] === false).map(part => part.label.toLowerCase());
-    const drums = PERC_IDS.filter(id => s.rhythm?.tracks?.[id]?.on).length;
-    const bits = [`${n} ${n > 1 ? 'notes' : 'note'}`, `${s.rhythm?.bpm ?? '?'} BPM`];
+    const parts = SHOWN_PARTS.filter(part => s.parts?.[part.id] === false).map(part => part.label.toLowerCase());
+    const drums = DRUMS_ENABLED ? PERC_IDS.filter(id => s.rhythm?.tracks?.[id]?.on).length : 0;
+    const bits = [`${n} ${n > 1 ? 'notes' : 'note'}`];
+    if (DRUMS_ENABLED) bits.push(`${s.rhythm?.bpm ?? '?'} BPM`);
     if (drums) bits.push(`${drums} perc.`);
     if (parts.length) bits.push('sans ' + parts.join(', '));
     if (s.name) bits.unshift(s.name);
@@ -472,7 +477,11 @@
     schedule() {
       const { loopStart, loopEnd, buffer } = this.data;
       const rate = this.base * state.a4 / 440;
-      while (this.next < this.ctx.currentTime + 1.5) {
+      const now = this.ctx.currentTime;
+      // Page figée ou minuteries ralenties : on a pris du retard. On repart de maintenant, sans empiler
+      // des segments « dans le passé » (qui peuvent laisser la note muette).
+      if (!this.first && this.next < now) this.next = now + 0.03;
+      while (this.next < now + 1.5) {
         const offset = this.first ? 0 : loopStart;
         const len = (loopEnd - offset) / rate;
         const xf = Math.min(this.data.xf ?? 1.2, (loopEnd - loopStart) / rate / 3);
@@ -486,8 +495,10 @@
         g.gain.setValueAtTime(1, t + len - xf);
         g.gain.setValueCurveAtTime(FADE_OUT, t + len - xf, xf);
         src.connect(g).connect(this.out);
-        src.start(t, offset);
-        src.stop(t + len + 0.05);
+        try {
+          src.start(t, offset);
+          src.stop(t + len + 0.05);
+        } catch (e) { console.warn('Segment non lancé', e); g.disconnect(); break; } // nouvel essai au prochain passage
         src.onended = () => { this.sources.delete(src); src.disconnect(); g.disconnect(); };
         this.sources.add(src);
         this.next = t + len - xf;
@@ -642,6 +653,8 @@
     async boot() {
       if (this.ready) return;
       if (typeof Tone === 'undefined') { alert('Tone.js introuvable (vendor/Tone.js).'); throw new Error('Tone missing'); }
+      // iPad/iPhone : son de type « lecture », pour ne pas être coupé par le mode silencieux.
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* non géré */ }
       await Tone.start();
       this.master = new Tone.Gain(state.master).toDestination();
       this.droneBus = new Tone.Gain(cur()?.droneLevel ?? 1).connect(this.master); // les trois pads passent par ici
@@ -660,6 +673,7 @@
       resume.mark(true);
       await this.ensure();
       this.playing = true;
+      audioGuard.start();
       rhythm.restart();
       this.sync();
       renderTransport();
@@ -670,6 +684,7 @@
       awake.set(false);
       resume.mark(false);
       this.playing = false;
+      audioGuard.stop();
       for (const midi of [...this.chains.keys()]) this.release(midi);
       for (const kind of SAMPLED) for (const midi of [...this.voicesOf(kind).keys()]) this.stopSample(kind, midi);
       rhythm.stop();
@@ -733,18 +748,39 @@
 
     startSample(kind, midi, vol) {
       const live = this.voicesOf(kind);
-      const token = { loading: true, vol };
+      const token = { loading: true, vol, failed: false, tries: 0, timer: null };
       live.set(midi, token);
       updateCell(kind, midi, cur());
-      loaderFor[kind](midi).then(data => {
-        if (live.get(midi) !== token) return; // éteint entre-temps
-        live.set(midi, new SampleVoice(kind, midi, data, token.vol));
-        updateCell(kind, midi, cur());
-      }).catch(err => {
-        console.error('Sample illisible', kind, noteName(midi), err);
-        if (live.get(midi) === token) live.delete(midi);
-        updateCell(kind, midi, cur());
-      });
+      // Le son se télécharge à la demande : si ça échoue (réseau), on réessaie tant que la note est allumée,
+      // au lieu de la laisser muette sans rien dire.
+      token.attempt = () => {
+        clearTimeout(token.timer);
+        loaderFor[kind](midi).then(data => {
+          if (live.get(midi) !== token) return; // éteint entre-temps
+          live.set(midi, new SampleVoice(kind, midi, data, token.vol));
+          updateCell(kind, midi, cur());
+          audioGuard.render();
+        }).catch(err => {
+          console.error('Sample illisible', kind, noteName(midi), err);
+          if (live.get(midi) !== token) return;
+          token.failed = true;
+          token.tries++;
+          token.timer = setTimeout(token.attempt, Math.min(15000, 1500 * 2 ** (token.tries - 1)));
+          updateCell(kind, midi, cur());
+          audioGuard.render();
+        });
+      };
+      token.attempt();
+    },
+
+    // Notes dont le son n'a pas pu être chargé (encore en nouvel essai).
+    failedCount() {
+      let n = 0;
+      for (const kind of SAMPLED) for (const sv of this.voicesOf(kind).values()) if (sv.loading && sv.failed) n++;
+      return n;
+    },
+    retryFailed() {
+      for (const kind of SAMPLED) for (const sv of this.voicesOf(kind).values()) if (sv.loading && sv.failed) sv.attempt();
     },
 
     stopSample(kind, midi) {
@@ -752,7 +788,7 @@
       const sv = live.get(midi);
       if (!sv) return;
       live.delete(midi);
-      if (sv.loading) return;
+      if (sv.loading) { clearTimeout(sv.timer); audioGuard.render(); return; }
       this.fading.set(sv, { kind, midi });
       sv.stop();
       setTimeout(() => {
@@ -923,6 +959,7 @@
     renderTransport();
     renderList();
     renderMain();
+    preloadPiece(p);
   }
 
   function renderTransport() {
@@ -978,8 +1015,8 @@
 
     const hv = history.info(p);
     main.innerHTML = `
-      <div class="parts" id="parts">
-        ${PARTS.map(part => `<button class="part ${p.parts[part.id] ? 'on' : ''} ${DRONE_PARTS.includes(part.id) && !p.parts.drone ? 'dim' : ''}" data-part="${part.id}" aria-pressed="${p.parts[part.id] ? 'true' : 'false'}">${part.label}</button>`).join('')}
+      <div class="parts parts-${SHOWN_PARTS.length}" id="parts">
+        ${SHOWN_PARTS.map(part => `<button class="part ${p.parts[part.id] ? 'on' : ''} ${DRONE_PARTS.includes(part.id) && !p.parts.drone ? 'dim' : ''}" data-part="${part.id}" aria-pressed="${p.parts[part.id] ? 'true' : 'false'}">${part.label}</button>`).join('')}
         <label class="level drone-level ${p.parts.drone ? '' : 'dim'}">Niveau du drone <input type="range" id="drone-level" min="-36" max="12" step="0.5"><span class="db" id="drone-level-db"></span></label>
       </div>
 
@@ -1339,7 +1376,9 @@
     if (!el || !p) return;
     const v = p[kind][midi];
     el.classList.toggle('on', !!v);
-    el.classList.toggle('loading', kind !== 'voices' && !!engine.voicesOf(kind).get(midi)?.loading);
+    const sv = kind !== 'voices' ? engine.voicesOf(kind).get(midi) : null;
+    el.classList.toggle('loading', !!sv?.loading && !sv.failed);
+    el.classList.toggle('failed', !!sv?.loading && !!sv.failed);
     const root = kind === 'bass' && bassRoot === midi;
     el.classList.toggle('root', root);
     el.style.setProperty('--vol', v ? v.vol : 0);
@@ -1599,7 +1638,7 @@
         // 2. Fusionner.
         const before = JSON.stringify({ p: state.pieces, d: state.deleted, a4: state.a4 });
         const beforeCount = state.pieces.length;
-        if (remote) merge(remote);
+        if (remote) { merge(remote); setTimeout(warmCache, 2000); }
         const merged = { pieces: state.pieces, deleted: state.deleted, a4: state.a4, savedAt: Date.now() };
         const localChanged = JSON.stringify({ p: state.pieces, d: state.deleted, a4: state.a4 }) !== before;
         if (localChanged) {
@@ -1813,6 +1852,64 @@
   };
   document.addEventListener('visibilitychange', () => awake.sync());
 
+  // ---------- Garde du son ----------
+  // Le système peut mettre l'audio en pause (appel, Siri, autre app, veille) sans le relancer. Tant que ça doit
+  // jouer, on vérifie chaque seconde et à chaque retour sur la page ; si la tablette exige un geste, le premier
+  // toucher relance. Un message s'affiche quand le son est en pause ou qu'une note n'a pas pu être chargée.
+  const audioGuard = {
+    timer: null,
+    get ctx() { return typeof Tone === 'undefined' ? null : Tone.getContext().rawContext; },
+    get paused() { return engine.playing && engine.ready && this.ctx && this.ctx.state !== 'running'; },
+    start() { if (!this.timer) this.timer = setInterval(() => this.check(), 1000); this.render(); },
+    stop() { clearInterval(this.timer); this.timer = null; this.render(); },
+    check() {
+      if (this.paused) { try { this.ctx.resume().catch(() => {}); } catch (e) { /* geste requis */ } }
+      this.render();
+    },
+    render() {
+      const el = $('#audio-status');
+      if (!el) return;
+      const failed = engine.playing ? engine.failedCount() : 0;
+      el.textContent = this.paused ? 'Son en pause : touchez l\'écran'
+        : failed ? (failed > 1 ? failed + ' sons introuvables' : 'Son introuvable') + ' (réseau ?) · nouvel essai…' : '';
+    },
+  };
+  for (const ev of ['visibilitychange', 'pageshow', 'focus']) window.addEventListener(ev, () => audioGuard.check(), true);
+  for (const ev of ['pointerdown', 'touchend', 'click', 'keydown']) window.addEventListener(ev, () => { if (audioGuard.paused) audioGuard.check(); }, true);
+  window.addEventListener('online', () => engine.retryFailed());
+
+  // Précharge les sons du morceau affiché, pour qu'ils partent tout de suite à « Lancer ».
+  function preloadPiece(p) {
+    if (!p || !useWav || typeof Tone === 'undefined') return;
+    for (const kind of SAMPLED) {
+      if (!padOn[kind](p)) continue;
+      for (const midi of Object.keys(p[kind])) loaderFor[kind](Number(midi)).catch(() => {});
+    }
+  }
+
+  // Garde sur l'appareil les sons utilisés par les morceaux (un par un, en tâche de fond) : ils ne dépendent
+  // plus du réseau au moment de jouer.
+  let warming = false;
+  async function warmCache() {
+    if (warming || !('caches' in window) || !useWav || !navigator.onLine) return;
+    warming = true;
+    try {
+      const urls = new Set();
+      for (const p of state.pieces) {
+        for (const midi of Object.keys(p.samples)) urls.add(wavUrl(Number(midi)));
+        if (Object.keys(p.bass).length) urls.add(BASS_URL);
+      }
+      const cache = await caches.open(SAMPLE_CACHE);
+      for (const u of urls) {
+        if (await cache.match(u)) continue;
+        const r = await fetch(u);
+        if (r.ok) await cache.put(u, r);
+      }
+      updateCacheStatus();
+    } catch (e) { /* réseau absent : ce sera pour la prochaine fois */ }
+    warming = false;
+  }
+
   // ---------- Reprise du son après un rechargement ----------
   // Si la page est rechargée pendant que ça joue (mise à jour, ou rechargement décidé par la tablette),
   // le son repart : tout seul quand le navigateur l'autorise, sinon au premier toucher (iPad).
@@ -1917,4 +2014,5 @@
 
   renderAll();
   resume.start();
+  setTimeout(warmCache, 4000);
 })();

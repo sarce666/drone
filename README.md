@@ -66,6 +66,9 @@ affichent « Nouvelle version disponible » à leur prochaine ouverture. Dépôt
   la banque (Do2 à Ré5).
 - **Pad 3 — Basse** : même grille, toutes les notes jouables, même curseur « Niveau » ; pas de panneau « Son »,
   la basse sort sans effet.
+- **Boîte à rythme désactivée** : le bouton Batterie et la section Rythme sont masqués et ne tournent plus.
+  Pour les remettre, passer `DRUMS_ENABLED` à `true` en haut de `app.js` puis republier ; les rythmes déjà
+  enregistrés dans les morceaux sont conservés. Ce qui suit décrit la boîte à rythme une fois réactivée.
 - **Rythme** : un séquenceur à cases. Tempo en BPM (champ, boutons − / +, curseur) commun aux trois pistes, compteur
   de temps (1 à 4) qui bat la mesure. Une ligne par instrument (grosse caisse, caisse claire, cymbale) : bouton
   ON/OFF (sur OFF, seule la ligne de titre reste visible), choix du son (plusieurs cymbales), niveau, puis les cases
@@ -85,6 +88,11 @@ affichent « Nouvelle version disponible » à leur prochaine ouverture. Dépôt
   veille (Screen Wake Lock ; « Écran maintenu allumé » s'affiche en haut). À l'arrêt, la veille normale reprend.
   Il faut iPadOS 16.4 ou plus récent dans Safari, 18.4 pour l'app installée sur l'écran d'accueil ; le mode
   économie d'énergie peut l'empêcher (« Veille non bloquée » s'affiche alors).
+- **Son qui ne part pas ou qui se coupe** : les sons d'harmonium et de basse se téléchargent à la demande. Ceux
+  du morceau affiché sont préchargés, ceux de tous les morceaux sont gardés sur l'appareil en tâche de fond. Si
+  un son ne peut pas être chargé (réseau), sa case est entourée de jaune avec « ! », un message s'affiche en haut
+  et l'app réessaie seule. Si le système met l'audio en pause (appel, Siri, autre app), l'app le relance ; au
+  besoin « Son en pause : touchez l'écran » s'affiche. Sur iPad, le son ignore le mode silencieux.
 - **Mise à jour sans perdre le son** : quand « Nouvelle version disponible » s'affiche, « Plus tard » laisse
   jouer (la nouvelle version s'ouvrira au prochain lancement de l'app). « Recharger » recharge la page puis le
   son reprend : tout seul si le navigateur l'autorise, sinon en touchant l'écran (« Toucher pour reprendre le
